@@ -450,6 +450,48 @@ describe("Git trees", () => {
       expect(yield* read(path.join(root.path, "outside.txt"))).toBe("changed outside\n")
     }),
   )
+
+  it.live("restores a file whose name only changed case across captures", () =>
+    Effect.gen(function* () {
+      const root = yield* tmpdirScoped()
+      const project = path.join(root.path, "project")
+      yield* Effect.promise(async () => {
+        await fs.mkdir(project)
+        await initRepo(project)
+        await fs.writeFile(path.join(project, "Button.tsx"), "content\n")
+      })
+      const git = yield* Git.Service
+      const source = yield* git.repo.discover(AbsolutePath.make(project))
+      if (!source) throw new Error("Repository not found")
+      const repository = yield* git.repo.create({
+        worktree: source.worktree,
+        gitDirectory: AbsolutePath.make(path.join(root.path, "storage")),
+        seed: source,
+      })
+      const scopes = [RelativePath.make(".")]
+      const names = ["Button.tsx", "temporary.tsx", "button.tsx"].map((name) => RelativePath.make(name))
+      const present = () => Effect.promise(async () => (await fs.readdir(project)).filter((name) => name !== ".git"))
+
+      const before = yield* git.tree.capture({ repository, scopes })
+      yield* Effect.promise(() => fs.rename(path.join(project, names[0]!), path.join(project, names[1]!)))
+      yield* git.tree.capture({ repository, scopes })
+      yield* Effect.promise(() => fs.rename(path.join(project, names[1]!), path.join(project, names[2]!)))
+      const after = yield* git.tree.capture({ repository, scopes })
+
+      // On a case-insensitive disk both spellings are one file, so removing either would delete the restored one.
+      for (const files of [names, names.toReversed()]) {
+        yield* git.tree.restore({ repository, files: new Map(files.map((file) => [file, before])) })
+        expect(yield* present()).toEqual(["Button.tsx"])
+        expect(yield* read(path.join(project, "Button.tsx"))).toBe("content\n")
+        // Redo restores the paths that differ from here, so both spellings have to be listed.
+        const undone = yield* git.tree.capture({ repository, scopes })
+        expect(yield* git.tree.files({ repository, from: after, to: undone })).toEqual([names[0]!, names[2]!])
+        yield* git.tree.restore({ repository, files: new Map(files.map((file) => [file, after])) })
+        expect(yield* present()).toEqual(["button.tsx"])
+        expect(yield* read(path.join(project, "button.tsx"))).toBe("content\n")
+      }
+    }),
+  )
 })
 
 describe("Git objects", () => {

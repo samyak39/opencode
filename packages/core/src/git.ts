@@ -1,5 +1,6 @@
 export * as Git from "./git.js"
 
+import { lstat } from "node:fs/promises"
 import os from "os"
 import path from "path"
 import { Cause, Context, Deferred, Effect, Exit, Layer, Option, PlatformError, Schedule, Schema } from "effect"
@@ -1185,6 +1186,15 @@ const layer = Layer.effect(
         ),
       )
 
+    const isSameFile = (left: string, right: string) =>
+      Effect.promise(async () => {
+        // Not `stat`: a symlink and its target are different files.
+        const [a, b] = await Promise.all(
+          [left, right].map((file) => lstat(file, { bigint: true }).catch(() => undefined)),
+        )
+        return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino
+      })
+
     const pathsInTree = Effect.fnUntraced(function* (
       repository: Repository,
       tree: TreeID,
@@ -1218,13 +1228,43 @@ const layer = Layer.effect(
           input.repository,
           Effect.gen(function* () {
             if (!input.files.size) return
-            if (!canBatchRestore([...input.files.keys()]))
+            if (!canBatchRestore([...input.files.keys()])) {
+              const spellings = Map.groupBy(input.files.keys(), foldPath)
               return yield* Effect.forEach(
                 input.files,
                 ([file, tree]) =>
                   Effect.gen(function* () {
-                    if (!(yield* hasEntry(input.repository, tree, file)))
+                    if (!(yield* hasEntry(input.repository, tree, file))) {
+                      const target = path.join(input.repository.worktree, file)
+                      // A disk that ignores case or Unicode form can hold this path and one being restored as a single
+                      // file. Rename it, because removing it would delete the restored file.
+                      for (const other of spellings.get(foldPath(file)) ?? []) {
+                        const kept = path.join(input.repository.worktree, other)
+                        if (other === file || !(yield* isSameFile(target, kept))) continue
+                        if (!(yield* hasEntry(input.repository, input.files.get(other)!, other))) continue
+                        yield* fs.rename(target, kept).pipe(
+                          Effect.mapError(
+                            (cause) =>
+                              new OperationError({
+                                operation: "restore",
+                                directory: input.repository.worktree,
+                                message: `Failed to rename ${file} to ${other}`,
+                                cause,
+                              }),
+                          ),
+                        )
+                        // This spelling still opens the file, so the next capture would not see it as deleted.
+                        return yield* withTemporaryIndex(input.repository, (index) =>
+                          repositoryOperation(
+                            "restore",
+                            input.repository,
+                            ["update-index", "--force-remove", "-z", "--stdin"],
+                            { stdin: file + "\0", index },
+                          ),
+                        )
+                      }
                       return yield* removePath(input.repository, file)
+                    }
                     yield* withTemporaryIndex(input.repository, (index) =>
                       repositoryOperation(
                         "restore",
@@ -1238,6 +1278,7 @@ const layer = Layer.effect(
                   }),
                 { discard: true },
               )
+            }
             const groups = new Map<TreeID, RelativePath[]>()
             input.files.forEach((tree, file) => {
               const list = groups.get(tree)
@@ -1628,6 +1669,9 @@ function nuls(text: string) {
 function literalPathspec(file: string) {
   return `:(literal)${file}`
 }
+
+/** Equal for spellings of a path that a case- or Unicode-insensitive disk can treat as the same file. */
+const foldPath = (file: string) => file.normalize("NFC").toLowerCase()
 
 /**
  * Paths whose restore operations commute: none inside another, and every segment
